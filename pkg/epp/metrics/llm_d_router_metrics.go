@@ -675,6 +675,27 @@ var (
 		[]string{"source_type"},
 	)
 
+	// LlmdDataLayerSnapshotAppliedTotal records pushed snapshots applied per source.
+	LlmdDataLayerSnapshotAppliedTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "datalayer_snapshot_applied_total",
+			Help:      metricsutil.HelpMsgWithStability("Pushed snapshots applied per snapshot source.", compbasemetrics.ALPHA),
+		},
+		[]string{"source"},
+	)
+
+	// LlmdDataLayerSnapshotRejectedTotal records pushed snapshots rejected per source and reason.
+	// Reason is malformed, version or too_large.
+	LlmdDataLayerSnapshotRejectedTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "datalayer_snapshot_rejected_total",
+			Help:      metricsutil.HelpMsgWithStability("Pushed snapshots rejected per snapshot source and reason.", compbasemetrics.ALPHA),
+		},
+		[]string{"source", "reason"},
+	)
+
 	// LlmdCrossReplicaPublishesTotal records cross-replica publishes, one per
 	// endpoint or flow control state, per state key and outcome.
 	LlmdCrossReplicaPublishesTotal = prometheus.NewCounterVec(

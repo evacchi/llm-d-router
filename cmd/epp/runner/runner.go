@@ -83,6 +83,7 @@ import (
 	labelproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/label"
 	extractormetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/metrics"
 	extmodels "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/models"
+	extractorsnapshot "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/snapshot"
 	exttopology "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/topology"
 	srcdcgm "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/dcgm"
 	sourcehealth "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/health"
@@ -90,6 +91,7 @@ import (
 	sourcemetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/metrics"
 	srcmodels "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/models"
 	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
+	sourcesnapshot "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/snapshot"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/bandselection"
 	evictfiltering "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/eviction/filtering"
 	evictordering "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/eviction/ordering"
@@ -965,6 +967,9 @@ func (r *Runner) registerInTreePlugins() {
 	fwkplugin.Register(sourcenotifications.NotificationSourceType, fwkplugin.StabilityBeta, sourcenotifications.NotificationSourceFactory)
 	fwkplugin.Register(sourcenotifications.EndpointNotificationSourceType, fwkplugin.StabilityBeta, sourcenotifications.EndpointSourceFactory)
 	fwkplugin.Register(srckvevents.PluginType, fwkplugin.StabilityAlpha, srckvevents.Factory)
+	// Alpha
+	fwkplugin.Register(sourcesnapshot.PluginType, fwkplugin.StabilityAlpha, sourcesnapshot.Factory)
+	fwkplugin.Register(extractorsnapshot.SnapshotExtractorType, fwkplugin.StabilityAlpha, extractorsnapshot.Factory)
 
 	// register request control plugins
 	// Beta
@@ -1266,6 +1271,35 @@ func (r *Runner) resolveDiscovery(rawConfig *configapiv1.EndpointPickerConfig) (
 		return nil, fmt.Errorf("discovery: plugin %q does not implement EndpointDiscovery", ref)
 	}
 	return disc, nil
+}
+
+// resolveSnapshotApplier returns the plugin to serve at /v1/snapshots and its
+// metric label, or nil when no snapshot-source is configured. The discovery
+// plugin is preferred because the documented configuration uses one instance
+// in both roles; otherwise a sole snapshot-source found in the plugin handle
+// is used.
+func (r *Runner) resolveSnapshotApplier(discovery fwkdl.EndpointDiscovery) (sourcesnapshot.Applier, string) {
+	if applier, ok := discovery.(sourcesnapshot.Applier); ok {
+		return applier, discovery.TypedName().Name
+	}
+	if r.PluginHandle == nil {
+		return nil, ""
+	}
+	found := []sourcesnapshot.Applier{}
+	names := []string{}
+	for _, p := range r.PluginHandle.GetAllPlugins() {
+		if applier, ok := p.(sourcesnapshot.Applier); ok {
+			found = append(found, applier)
+			names = append(names, p.TypedName().Name)
+		}
+	}
+	if len(found) == 1 {
+		return found[0], names[0]
+	}
+	if len(found) > 1 {
+		setupLog.Info("snapshot API not mounted: several snapshot-source plugins configured, cannot pick one", "names", names)
+	}
+	return nil, ""
 }
 
 // setupPeerDiscovery runs the PeerDiscovery plugin referenced by
@@ -1664,7 +1698,11 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		if opts.EnableClassifyAPI {
 			classifyAPI = runserver.NewClassifyAPIHandler(director, r.parserRegistry, opts.MaxRequestBodySize, ready)
 		}
-		return serveMetrics(ctx, opts.MetricsPort, opts.EnablePprof, r.PluginHandle, endpointsAPI, classifyAPI)
+		var snapshotAPI http.Handler
+		if applier, source := r.resolveSnapshotApplier(disc); applier != nil {
+			snapshotAPI = runserver.NewSnapshotAPIHandler(applier, source)
+		}
+		return serveMetrics(ctx, opts.MetricsPort, opts.EnablePprof, r.PluginHandle, endpointsAPI, classifyAPI, snapshotAPI)
 	})
 	// A canceled context is the normal shutdown. Any other error ends the
 	// process with exit status 1 and is logged by runFileDiscovery. The error is
@@ -1697,7 +1735,8 @@ const metricsShutdownTimeout = 5 * time.Second
 // Go runtime/process metrics and silently omit every EPP metric.
 // endpointsAPI is served at runserver.EndpointsAPIPath when non-nil.
 // classifyAPI is served at runserver.ClassifyAPIPath+"/" when non-nil.
-func serveMetrics(ctx context.Context, port uint16, enablePprof bool, plugins fwkplugin.HandlePlugins, endpointsAPI http.Handler, classifyAPI http.Handler) error {
+// snapshotAPI is served at runserver.SnapshotAPIPath when non-nil.
+func serveMetrics(ctx context.Context, port uint16, enablePprof bool, plugins fwkplugin.HandlePlugins, endpointsAPI http.Handler, classifyAPI http.Handler, snapshotAPI http.Handler) error {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.HandlerFor(ctrlmetrics.Registry, promhttp.HandlerOpts{EnableOpenMetrics: true}))
 	if enablePprof {
@@ -1711,6 +1750,9 @@ func serveMetrics(ctx context.Context, port uint16, enablePprof bool, plugins fw
 	}
 	if classifyAPI != nil {
 		mux.Handle(runserver.ClassifyAPIPath+"/", classifyAPI)
+	}
+	if snapshotAPI != nil {
+		mux.Handle(runserver.SnapshotAPIPath, snapshotAPI)
 	}
 	srv := &http.Server{Addr: fmt.Sprintf(":%d", port), Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	go func() {

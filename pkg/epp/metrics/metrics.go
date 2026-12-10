@@ -164,6 +164,8 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(LlmdDataLayerExtractErrorsTotal)
 		metrics.Registry.MustRegister(LlmdDataLayerPollsTotal)
 		metrics.Registry.MustRegister(LlmdDataLayerPollDuration)
+		metrics.Registry.MustRegister(LlmdDataLayerSnapshotAppliedTotal)
+		metrics.Registry.MustRegister(LlmdDataLayerSnapshotRejectedTotal)
 		metrics.Registry.MustRegister(LlmdCrossReplicaPublishesTotal)
 		metrics.Registry.MustRegister(LlmdCrossReplicaLastPublishTimestamp)
 		metrics.Registry.MustRegister(LlmdCrossReplicaPublishCycleDuration)
@@ -254,6 +256,8 @@ func Reset() {
 	LlmdDataLayerExtractErrorsTotal.Reset()
 	LlmdDataLayerPollsTotal.Reset()
 	LlmdDataLayerPollDuration.Reset()
+	LlmdDataLayerSnapshotAppliedTotal.Reset()
+	LlmdDataLayerSnapshotRejectedTotal.Reset()
 	LlmdCrossReplicaPublishesTotal.Reset()
 	LlmdCrossReplicaLastPublishTimestamp.Reset()
 	LlmdCrossReplicaPublishCycleDuration.Reset()
@@ -997,6 +1001,37 @@ const (
 	// DataLayerPollOutcomeTimeout: the poll deadline expired, whatever Dispatch returned.
 	DataLayerPollOutcomeTimeout = "timeout"
 )
+
+// Snapshot rejection reasons recorded in LlmdDataLayerSnapshotRejectedTotal.
+const (
+	// SnapshotRejectionMalformed: the body is not a well-formed snapshot.
+	SnapshotRejectionMalformed = "malformed"
+	// SnapshotRejectionVersion: the payload version is unsupported.
+	SnapshotRejectionVersion = "version"
+	// SnapshotRejectionTooLarge: the body exceeds the handler's byte cap.
+	SnapshotRejectionTooLarge = "too_large"
+)
+
+// InitSnapshotMetrics creates the applied series and the three rejection
+// reason series for a source at zero, so the first accepted or refused
+// snapshot is an increment on an existing series instead of the birth of a
+// new one. Safe to call repeatedly.
+func InitSnapshotMetrics(source string) {
+	LlmdDataLayerSnapshotAppliedTotal.WithLabelValues(source)
+	for _, reason := range []string{SnapshotRejectionMalformed, SnapshotRejectionVersion, SnapshotRejectionTooLarge} {
+		LlmdDataLayerSnapshotRejectedTotal.WithLabelValues(source, reason)
+	}
+}
+
+// RecordSnapshotApplied counts one applied snapshot for a source.
+func RecordSnapshotApplied(source string) {
+	LlmdDataLayerSnapshotAppliedTotal.WithLabelValues(source).Inc()
+}
+
+// RecordSnapshotRejected counts one rejected snapshot for a source and reason.
+func RecordSnapshotRejected(source, reason string) {
+	LlmdDataLayerSnapshotRejectedTotal.WithLabelValues(source, reason).Inc()
+}
 
 // InitDataLayerPollMetrics creates the three outcome series and the duration
 // histogram for a source type at zero, so the first non-success poll is an

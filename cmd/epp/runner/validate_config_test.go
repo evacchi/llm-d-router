@@ -276,3 +276,33 @@ func editBase(t *testing.T, old, replacement string) string {
 	require.Equal(t, 1, strings.Count(validateConfigBase, old), "%q must occur exactly once", old)
 	return strings.Replace(validateConfigBase, old, replacement, 1)
 }
+
+func TestValidateConfigSnapshotIngest(t *testing.T) {
+	configText := `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: snapshot-source
+  name: snapshot-source
+  parameters:
+    maxAge: 30s
+- type: snapshot-extractor
+dataLayer:
+  injectDefaults: false
+  discovery:
+    endpoints:
+      pluginRef: snapshot-source
+  sources:
+    - pluginRef: snapshot-source
+      extractors:
+        - pluginRef: snapshot-extractor
+`
+	r := validateConfigText(t, configText)
+
+	snap := r.PluginHandle.Plugin("snapshot-source")
+	require.NotNil(t, snap)
+	require.Equal(t, "snapshot-source", snap.TypedName().Type)
+
+	extractor := r.PluginHandle.Plugin("snapshot-extractor")
+	require.NotNil(t, extractor)
+	require.Equal(t, "snapshot-extractor", extractor.TypedName().Type)
+}

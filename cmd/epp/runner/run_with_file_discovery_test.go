@@ -40,6 +40,8 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	healthPb "google.golang.org/grpc/health/grpc_health_v1"
 
+	sourcesnapshot "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/snapshot"
+
 	fwknet "github.com/llm-d/llm-d-router/test/framework/net"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 
@@ -614,7 +616,7 @@ func TestServeMetrics_ServesPluginState(t *testing.T) {
 	port, err := fwknet.GetFreePort()
 	require.NoError(t, err)
 	errCh := make(chan error, 1)
-	go func() { errCh <- serveMetrics(ctx, uint16(port), false, handle, nil, nil) }() //#nosec -- port is an OS-assigned ephemeral TCP port, always <= 65535
+	go func() { errCh <- serveMetrics(ctx, uint16(port), false, handle, nil, nil, nil) }() //#nosec -- port is an OS-assigned ephemeral TCP port, always <= 65535
 
 	url := fmt.Sprintf("http://127.0.0.1:%d%s", port, runserver.PluginStateDebugPath)
 	client := &http.Client{Timeout: 2 * time.Second}
@@ -666,7 +668,7 @@ func TestServeMetrics_EndpointsAPIOptIn(t *testing.T) {
 			require.NoError(t, err)
 			errCh := make(chan error, 1)
 			go func() {
-				errCh <- serveMetrics(ctx, uint16(port), false, testutils.NewTestHandle(ctx), endpointsAPI, nil)
+				errCh <- serveMetrics(ctx, uint16(port), false, testutils.NewTestHandle(ctx), endpointsAPI, nil, nil)
 			}() //#nosec -- port is an OS-assigned ephemeral TCP port, always <= 65535
 
 			url := fmt.Sprintf("http://127.0.0.1:%d%s", port, runserver.EndpointsAPIPath)
@@ -674,6 +676,57 @@ func TestServeMetrics_EndpointsAPIOptIn(t *testing.T) {
 			var status int
 			require.Eventually(t, func() bool {
 				resp, err := client.Get(url)
+				if err != nil {
+					return false
+				}
+				defer resp.Body.Close()
+				status = resp.StatusCode
+				return true
+			}, 2*time.Second, 20*time.Millisecond, "metrics server should accept connections")
+			assert.Equal(t, tc.wantStatus, status)
+
+			cancel()
+			require.NoError(t, <-errCh)
+		})
+	}
+}
+
+// TestServeMetrics_SnapshotAPIOptIn checks the snapshot API is only served
+// on the metrics server when a handler is passed (snapshot-source configured).
+func TestServeMetrics_SnapshotAPIOptIn(t *testing.T) {
+	tests := []struct {
+		name       string
+		enabled    bool
+		wantStatus int
+	}{
+		{name: "disabled by default", enabled: false, wantStatus: http.StatusNotFound},
+		{name: "enabled", enabled: true, wantStatus: http.StatusServiceUnavailable},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var snapshotAPI http.Handler
+			if tc.enabled {
+				p, err := sourcesnapshot.Factory(sourcesnapshot.PluginType, nil, nil)
+				require.NoError(t, err)
+				applier, ok := p.(sourcesnapshot.Applier)
+				require.True(t, ok)
+				snapshotAPI = runserver.NewSnapshotAPIHandler(applier, "snapshot-api-mount-test")
+			}
+			port, err := fwknet.GetFreePort()
+			require.NoError(t, err)
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- serveMetrics(ctx, uint16(port), false, testutils.NewTestHandle(ctx), nil, nil, snapshotAPI)
+			}() //#nosec -- port is an OS-assigned ephemeral TCP port, always <= 65535
+
+			url := fmt.Sprintf("http://127.0.0.1:%d%s", port, runserver.SnapshotAPIPath)
+			client := &http.Client{Timeout: 2 * time.Second}
+			var status int
+			require.Eventually(t, func() bool {
+				resp, err := client.Post(url, "application/json", strings.NewReader(`{"version":1,"endpoints":[]}`))
 				if err != nil {
 					return false
 				}
@@ -959,7 +1012,7 @@ func TestServeMetrics_ClassifyAPIOptIn(t *testing.T) {
 			require.NoError(t, err)
 			errCh := make(chan error, 1)
 			go func() {
-				errCh <- serveMetrics(ctx, uint16(port), false, testutils.NewTestHandle(ctx), nil, classifyAPI)
+				errCh <- serveMetrics(ctx, uint16(port), false, testutils.NewTestHandle(ctx), nil, classifyAPI, nil)
 			}() //#nosec -- port is an OS-assigned ephemeral TCP port, always <= 65535
 
 			url := fmt.Sprintf("http://127.0.0.1:%d%s/v1/chat/completions", port, runserver.ClassifyAPIPath)

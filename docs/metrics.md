@@ -529,6 +529,8 @@ type; no endpoint, pod or plugin-instance labels are emitted.
 | `llm_d_epp_datalayer_poll_duration_seconds` | Histogram | `source_type` | Wall-clock time of each `Dispatch` call, from the call to its return. The histogram uses cumulative buckets with finite upper bounds from 0.5 ms to 2.5 s. The per-poll deadline is 1 s. |
 | `llm_d_epp_datalayer_poll_errors_total` | Counter | `source_type` | Polls whose `Dispatch` returned an error. |
 | `llm_d_epp_datalayer_extract_errors_total` | Counter | `source_type`, `extractor_type` | Extractor failures. |
+| `llm_d_epp_datalayer_snapshot_applied_total` | Counter | `source` | Snapshots accepted and applied via `POST /v1/snapshots`. |
+| `llm_d_epp_datalayer_snapshot_rejected_total` | Counter | `source`, `reason` | Snapshots refused via `POST /v1/snapshots`. `reason` is `malformed`, `version` or `too_large`. |
 
 A poll is one `Dispatch` call on a polling source for one endpoint. Ticks a source skips because
 of its configured interval are not polls and are not counted. A poll interrupted by collector

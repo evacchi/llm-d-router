@@ -210,3 +210,37 @@ func TestDirector_ReleasesRequestHandlingProducerStateWhenScreenersEliminateAll(
 	assert.Equal(t, 0, released)
 	assert.Equal(t, 1, abandoned)
 }
+
+// TestClassifyRequest verifies that ClassifyRequest schedules the request the
+// way HandleRequest does but stops before admission and PreRequest: producers
+// receive RequestAbandoned, the admission controller is not called, and no
+// PreRequest plugin runs.
+func TestClassifyRequest(t *testing.T) {
+	producer := newRequestStateProducer("state")
+	preRequestCalled := false
+	preRequest := &mockPreRequestPlugin{name: "pre", modifyFn: func(*fwksched.InferenceRequest) { preRequestCalled = true }}
+	admission := &mockAdmissionController{}
+	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{producer})
+
+	dir, ctx := newSinglePodDirector(t, singlePodSchedulingResult())
+	dir.admissionController = admission
+	dir.requestControlPlugins = *NewConfig().
+		WithRequestHandlingDataProducers(producer).
+		WithPreRequestPlugins(preRequest)
+
+	reqCtx, request := requestHandlingTestRequest(t, "classify")
+	parseResult, err := reqCtx.Parser.ParseRequest(ctx, request.RawBody, request.Headers)
+	require.NoError(t, err)
+
+	result, err := dir.ClassifyRequest(ctx, reqCtx, parseResult.Body)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	endpoints := result.ProfileResults[result.PrimaryProfileName].TargetEndpoints
+	require.Len(t, endpoints, 1)
+	assert.Equal(t, "pod1", endpoints[0].GetMetadata().ID.Name)
+	assert.Empty(t, admission.admitPriorities, "admission controller must not run for a classified request")
+	assert.False(t, preRequestCalled, "PreRequest plugins must not run for a classified request")
+	released, abandoned := producer.counts()
+	assert.Equal(t, 0, released)
+	assert.Equal(t, 1, abandoned)
+}

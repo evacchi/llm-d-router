@@ -605,7 +605,14 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		return nil, nil, err
 	}
 
-	serverRunner := r.newServerRunner(servingCtx, opts, eppConfig, ds, scheduler, gknn, controllerCfg, nil)
+	serverRunner, director := r.newServerRunner(servingCtx, opts, eppConfig, ds, scheduler, gknn, controllerCfg, nil)
+	if opts.EnableClassifyAPI {
+		classifyAPI := runserver.NewClassifyAPIHandler(director, r.parserRegistry, opts.MaxRequestBodySize, ds.PoolHasSynced)
+		if err = mgr.AddMetricsServerExtraHandler(runserver.ClassifyAPIPath+"/", classifyAPI); err != nil {
+			setupLog.Error(err, "Failed to setup classify API handler")
+			return nil, nil, err
+		}
+	}
 
 	if err := serverRunner.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to setup EPP controllers")
@@ -672,9 +679,9 @@ func (r *Runner) configureServing(opts *runserver.Options, eppConfig *config.Con
 // newServerRunner builds admission control, the director and the ext_proc
 // server runner for the pool identified by gknn. objectivePriorities are
 // provisioned as flow control priority bands before the server runner is
-// returned.
+// returned. It also returns the director, which serves the classify API.
 func (r *Runner) newServerRunner(ctx context.Context, opts *runserver.Options, eppConfig *config.Config, ds datastore.Datastore,
-	scheduler requestcontrol.Scheduler, gknn common.GKNN, controllerCfg runserver.ControllerConfig, objectivePriorities map[int]struct{}) *runserver.ExtProcServerRunner {
+	scheduler requestcontrol.Scheduler, gknn common.GKNN, controllerCfg runserver.ControllerConfig, objectivePriorities map[int]struct{}) (*runserver.ExtProcServerRunner, *requestcontrol.Director) {
 	endpointCandidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds,
 		requestcontrol.WithDisableEndpointSubsetFilter(opts.DisableEndpointSubsetFilter)))
 	endpointCandidates, admissionController, bandControlPlane, requestEvictor := r.initAdmissionControl(ctx, opts, eppConfig, endpointCandidates, gknn.NamespacedName.String())
@@ -692,7 +699,7 @@ func (r *Runner) newServerRunner(ctx context.Context, opts *runserver.Options, e
 	if requestEvictor != nil {
 		serverRunner.EvictChannelLookup = requestEvictor.EvictionRegistry()
 	}
-	return serverRunner
+	return serverRunner, director
 }
 
 // appProtocolSupporters returns the configured parsers as the app protocol
@@ -1574,7 +1581,7 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	// runner's band control plane is read only by SetupWithManager, which this
 	// mode never calls, and NewControllerConfig(false) starts no
 	// InferenceObjective reconciler, so nothing updates the bands at runtime.
-	serverRunner := r.newServerRunner(r.servingCtx, opts, eppConfig, ds, scheduler, gknn,
+	serverRunner, director := r.newServerRunner(r.servingCtx, opts, eppConfig, ds, scheduler, gknn,
 		runserver.NewControllerConfig(false), objectivePriorities)
 	if r.grpcListener != nil {
 		serverRunner.GrpcListener = r.grpcListener
@@ -1641,18 +1648,23 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		return runnable.NoLeaderElection(runnable.GRPCServer("health", healthSrv, opts.GRPCHealthPort)).Start(ctx)
 	})
 	g.Add("metrics", func(ctx context.Context) error {
+		ready := func() bool {
+			select {
+			case <-disc.Ready():
+				return true
+			default:
+				return false
+			}
+		}
 		var endpointsAPI http.Handler
 		if opts.EnableEndpointsAPI {
-			endpointsAPI = runserver.NewEndpointsAPIHandler(ds, func() bool {
-				select {
-				case <-disc.Ready():
-					return true
-				default:
-					return false
-				}
-			})
+			endpointsAPI = runserver.NewEndpointsAPIHandler(ds, ready)
 		}
-		return serveMetrics(ctx, opts.MetricsPort, opts.EnablePprof, r.PluginHandle, endpointsAPI)
+		var classifyAPI http.Handler
+		if opts.EnableClassifyAPI {
+			classifyAPI = runserver.NewClassifyAPIHandler(director, r.parserRegistry, opts.MaxRequestBodySize, ready)
+		}
+		return serveMetrics(ctx, opts.MetricsPort, opts.EnablePprof, r.PluginHandle, endpointsAPI, classifyAPI)
 	})
 	// A canceled context is the normal shutdown. Any other error ends the
 	// process with exit status 1 and is logged by runFileDiscovery. The error is
@@ -1684,7 +1696,8 @@ const metricsShutdownTimeout = 5 * time.Second
 // must serve ctrlmetrics.Registry directly; promhttp.Handler() would expose only
 // Go runtime/process metrics and silently omit every EPP metric.
 // endpointsAPI is served at runserver.EndpointsAPIPath when non-nil.
-func serveMetrics(ctx context.Context, port uint16, enablePprof bool, plugins fwkplugin.HandlePlugins, endpointsAPI http.Handler) error {
+// classifyAPI is served at runserver.ClassifyAPIPath+"/" when non-nil.
+func serveMetrics(ctx context.Context, port uint16, enablePprof bool, plugins fwkplugin.HandlePlugins, endpointsAPI http.Handler, classifyAPI http.Handler) error {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.HandlerFor(ctrlmetrics.Registry, promhttp.HandlerOpts{EnableOpenMetrics: true}))
 	if enablePprof {
@@ -1695,6 +1708,9 @@ func serveMetrics(ctx context.Context, port uint16, enablePprof bool, plugins fw
 	mux.Handle(runserver.PluginStateDebugPath, runserver.NewPluginStateDebugHandler(plugins))
 	if endpointsAPI != nil {
 		mux.Handle(runserver.EndpointsAPIPath, endpointsAPI)
+	}
+	if classifyAPI != nil {
+		mux.Handle(runserver.ClassifyAPIPath+"/", classifyAPI)
 	}
 	srv := &http.Server{Addr: fmt.Sprintf(":%d", port), Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	go func() {

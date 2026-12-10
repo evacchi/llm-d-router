@@ -48,6 +48,14 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	localsyncer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/local"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
+
+	"github.com/go-logr/logr"
+
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 )
 
 const (
@@ -606,7 +614,7 @@ func TestServeMetrics_ServesPluginState(t *testing.T) {
 	port, err := fwknet.GetFreePort()
 	require.NoError(t, err)
 	errCh := make(chan error, 1)
-	go func() { errCh <- serveMetrics(ctx, uint16(port), false, handle, nil) }() //#nosec -- port is an OS-assigned ephemeral TCP port, always <= 65535
+	go func() { errCh <- serveMetrics(ctx, uint16(port), false, handle, nil, nil) }() //#nosec -- port is an OS-assigned ephemeral TCP port, always <= 65535
 
 	url := fmt.Sprintf("http://127.0.0.1:%d%s", port, runserver.PluginStateDebugPath)
 	client := &http.Client{Timeout: 2 * time.Second}
@@ -657,7 +665,9 @@ func TestServeMetrics_EndpointsAPIOptIn(t *testing.T) {
 			port, err := fwknet.GetFreePort()
 			require.NoError(t, err)
 			errCh := make(chan error, 1)
-			go func() { errCh <- serveMetrics(ctx, uint16(port), false, testutils.NewTestHandle(ctx), endpointsAPI) }() //#nosec -- port is an OS-assigned ephemeral TCP port, always <= 65535
+			go func() {
+				errCh <- serveMetrics(ctx, uint16(port), false, testutils.NewTestHandle(ctx), endpointsAPI, nil)
+			}() //#nosec -- port is an OS-assigned ephemeral TCP port, always <= 65535
 
 			url := fmt.Sprintf("http://127.0.0.1:%d%s", port, runserver.EndpointsAPIPath)
 			client := &http.Client{Timeout: 2 * time.Second}
@@ -914,5 +924,65 @@ dataLayer:
 		}
 	case <-time.After(30 * time.Second):
 		t.Fatal("Run did not return after the context was canceled")
+	}
+}
+
+type stubClassifyClassifier struct{}
+
+func (stubClassifyClassifier) ClassifyRequest(_ context.Context, _ *handlers.RequestContext, _ *fwkrequest.InferenceRequestBody) (*fwksched.SchedulingResult, error) {
+	// Profiles stay empty: this test exercises the metrics-server route, not scheduling.
+	return &fwksched.SchedulingResult{PrimaryProfileName: "default", ProfileResults: map[string]*fwksched.ProfileRunResult{}}, nil
+}
+
+// TestServeMetrics_ClassifyAPIOptIn checks the classify API is only served on
+// the metrics server when a handler is passed (--enable-classify-api).
+func TestServeMetrics_ClassifyAPIOptIn(t *testing.T) {
+	tests := []struct {
+		name       string
+		enabled    bool
+		wantStatus int
+	}{
+		{name: "disabled by default", enabled: false, wantStatus: http.StatusNotFound},
+		{name: "enabled", enabled: true, wantStatus: http.StatusOK},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var classifyAPI http.Handler
+			if tc.enabled {
+				parsers := handlers.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+				classifyAPI = runserver.NewClassifyAPIHandler(stubClassifyClassifier{}, parsers, 0, func() bool { return true })
+			}
+			port, err := fwknet.GetFreePort()
+			require.NoError(t, err)
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- serveMetrics(ctx, uint16(port), false, testutils.NewTestHandle(ctx), nil, classifyAPI)
+			}() //#nosec -- port is an OS-assigned ephemeral TCP port, always <= 65535
+
+			url := fmt.Sprintf("http://127.0.0.1:%d%s/v1/chat/completions", port, runserver.ClassifyAPIPath)
+			client := &http.Client{Timeout: 2 * time.Second}
+			var status int
+			require.Eventually(t, func() bool {
+				req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+				if reqErr != nil {
+					return false
+				}
+				req.Header.Set("content-type", "application/json")
+				resp, err := client.Do(req)
+				if err != nil {
+					return false
+				}
+				defer resp.Body.Close()
+				status = resp.StatusCode
+				return true
+			}, 2*time.Second, 20*time.Millisecond, "metrics server should accept connections")
+			assert.Equal(t, tc.wantStatus, status)
+
+			cancel()
+			require.NoError(t, <-errCh)
+		})
 	}
 }

@@ -228,9 +228,21 @@ func (d *Director) getInferenceObjective(ctx context.Context, reqCtx *handlers.R
 	return infObjective
 }
 
+// dispatchMode selects how far handleRequest runs.
+type dispatchMode int
+
+const (
+	// dispatchCommit admits, schedules, runs PreRequest plugins and
+	// prepares the request for forwarding.
+	dispatchCommit dispatchMode = iota
+	// dispatchQuery schedules only. It skips admission and stops before
+	// PreRequest, so producers receive RequestAbandoned.
+	dispatchQuery
+)
+
 // HandleRequest orchestrates the request lifecycle.
 // It always returns the requestContext even in the error case, as the request context is used in error handling.
-func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) (_ *handlers.RequestContext, err error) {
+func (d *Director) handleRequest(ctx context.Context, reqCtx *handlers.RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody, mode dispatchMode) (_ *handlers.RequestContext, err error) {
 	tracer := tracing.Tracer("llm-d-router/pkg/epp/requestcontrol")
 	ctx, span := tracer.Start(ctx, "request_orchestration", trace.WithSpanKind(trace.SpanKindServer))
 	// An error while admitting (admission controller, candidate lookup, screeners, Admitter plugins)
@@ -417,9 +429,11 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	ctx = log.IntoContext(ctx, logger)
 
 	admitting = true
-	// Admit may block until flow control admits the request.
-	if err := d.admissionController.Admit(ctx, reqCtx, priority); err != nil {
-		return reqCtx, err
+	if mode == dispatchCommit {
+		// Admit may block until flow control admits the request.
+		if err := d.admissionController.Admit(ctx, reqCtx, priority); err != nil {
+			return reqCtx, err
+		}
 	}
 	// IsRecording guards keep the tracing-disabled path allocation-free.
 	if reqCtx.FlowControlAdmitted && span.IsRecording() {
@@ -428,7 +442,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	}
 	reservationPending := false
 	reservationReleaser, hasReservationReleaser := d.admissionController.(dispatchReservationReleaser)
-	if hasReservationReleaser {
+	if hasReservationReleaser && mode == dispatchCommit {
 		reservationPending = true
 		defer func() {
 			if reservationPending {
@@ -509,6 +523,10 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	}
 
 	reqCtx.SchedulingRequest.SchedulingResult = result
+	// The deferred releaseProducerState rolls back producer state.
+	if mode == dispatchQuery {
+		return reqCtx, nil
+	}
 
 	// Prepare Request (Populates RequestContext and call PreRequest plugins)
 	// Insert target endpoint to instruct Envoy to route requests to the specified target pod and attach the port number.
@@ -529,6 +547,22 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 		return reqCtx, err
 	}
 	return reqCtx, nil
+}
+
+// HandleRequest orchestrates the request lifecycle.
+// It always returns the requestContext even in the error case, as the request context is used in error handling.
+func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) (*handlers.RequestContext, error) {
+	return d.handleRequest(ctx, reqCtx, inferenceRequestBody, dispatchCommit)
+}
+
+// ClassifyRequest runs request control and scheduling for a request the
+// EPP does not forward. It skips admission and PreRequest plugins.
+func (d *Director) ClassifyRequest(ctx context.Context, reqCtx *handlers.RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) (*fwksched.SchedulingResult, error) {
+	if _, err := d.handleRequest(ctx, reqCtx, inferenceRequestBody, dispatchQuery); err != nil {
+		return nil, err
+	}
+
+	return reqCtx.SchedulingRequest.SchedulingResult, nil
 }
 
 // sanitizeClientFields removes request fields that only a trusted caller may

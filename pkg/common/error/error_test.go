@@ -311,3 +311,29 @@ func TestFormatError_UnrecognizedCode(t *testing.T) {
 		t.Errorf("error = %v, want ErrNoHTTPStatus", err)
 	}
 }
+
+func TestHTTPStatus(t *testing.T) {
+	tests := []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantOK     bool
+	}{
+		{name: "BadRequest maps to 400", err: Error{Code: BadRequest, Msg: "invalid input"}, wantStatus: 400, wantOK: true},
+		{name: "ResourceExhausted maps to 429", err: Error{Code: ResourceExhausted, Msg: "no capacity"}, wantStatus: 429, wantOK: true},
+		{name: "ServiceUnavailable maps to 503", err: Error{Code: ServiceUnavailable, Msg: "no endpoints"}, wantStatus: 503, wantOK: true},
+		{name: "non-Error value is unrecognized", err: errors.New("plain error"), wantOK: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotStatus, gotOK := HTTPStatus(tt.err)
+			if gotOK != tt.wantOK {
+				t.Fatalf("HTTPStatus() ok = %v, want %v", gotOK, tt.wantOK)
+			}
+			if gotOK && gotStatus != tt.wantStatus {
+				t.Errorf("HTTPStatus() status = %d, want %d", gotStatus, tt.wantStatus)
+			}
+		})
+	}
+}

@@ -114,6 +114,13 @@ func ModelServerStatusCode(status string) string {
 	}
 }
 
+// HTTPStatus returns the HTTP status err is answered with. ok is false when
+// err carries no recognized canonical code.
+func HTTPStatus(err error) (status int, ok bool) {
+	status, ok = httpCodes[CanonicalCode(err)]
+	return status, ok
+}
+
 // httpCodes maps a canonical code to the HTTP status it is answered with. The
 // envelope derives its error type from the status (reqcommon.ErrorEnvelope).
 var httpCodes = map[string]int{

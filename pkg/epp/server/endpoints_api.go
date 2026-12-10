@@ -24,6 +24,7 @@ import (
 	"slices"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 )
 
 // EndpointsAPIPath serves a read-only snapshot of the endpoints the datastore
@@ -48,6 +49,34 @@ type endpointsAPIEntry struct {
 	Port      string            `json:"port"`
 	Rank      int               `json:"rank"`
 	Labels    map[string]string `json:"labels"`
+}
+
+func newEndpointsAPIEntry(md *fwkdl.EndpointMetadata) endpointsAPIEntry {
+	labels := md.Labels
+	if labels == nil {
+		labels = emptyLabels // clients index labels directly; never send null
+	}
+	return endpointsAPIEntry{
+		Name:      md.Name,
+		Namespace: md.ID.Namespace,
+		Address:   md.Address,
+		Port:      md.Port,
+		Rank:      md.RankIndex,
+		Labels:    labels,
+	}
+}
+
+// writeJSON encodes body as JSON and answers with status. An encoding error
+// is returned before any bytes are written.
+func writeJSON(w http.ResponseWriter, status int, body any) error {
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(payload)
+	return nil
 }
 
 // NewEndpointsAPIHandler returns a GET-only handler listing the datastore's
@@ -75,30 +104,15 @@ func NewEndpointsAPIHandler(ds datastore.Datastore, ready func() bool) http.Hand
 			if md == nil {
 				continue
 			}
-			labels := md.Labels
-			if labels == nil {
-				labels = emptyLabels // clients index labels directly; never send null
-			}
-			resp.Endpoints = append(resp.Endpoints, endpointsAPIEntry{
-				Name:      md.Name,
-				Namespace: md.ID.Namespace,
-				Address:   md.Address,
-				Port:      md.Port,
-				Rank:      md.RankIndex,
-				Labels:    labels,
-			})
+			resp.Endpoints = append(resp.Endpoints, newEndpointsAPIEntry(md))
 		}
 		slices.SortFunc(resp.Endpoints, func(a, b endpointsAPIEntry) int {
 			return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name), cmp.Compare(a.Rank, b.Rank))
 		})
 
-		payload, err := json.Marshal(resp)
-		if err != nil {
+		if err := writeJSON(w, http.StatusOK, resp); err != nil {
 			http.Error(w, fmt.Sprintf("failed to encode endpoints: %v", err), http.StatusInternalServerError)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(payload)
 	})
 }

@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -105,6 +106,70 @@ func TestFilter_NarrowToSticky(t *testing.T) {
 	}
 	result := p.Filter(context.Background(), nil, endpoints)
 	assert.Equal(t, 2, len(result), "should narrow to sticky endpoints")
+}
+
+func TestFilter_DeepestOnly(t *testing.T) {
+	tests := []struct {
+		name    string
+		config  string
+		matches map[string]int
+		want    []string
+	}{
+		{
+			name:    "off keeps every endpoint over the threshold",
+			config:  `{"affinityThreshold": 0.6, "maxTTFTPenaltyMs": 0}`,
+			matches: map[string]int{"current": 95, "left": 80, "cold": 0},
+			want:    []string{"current", "left"},
+		},
+		{
+			name:    "keeps the longest match",
+			config:  `{"affinityThreshold": 0.6, "maxTTFTPenaltyMs": 0, "deepestOnly": true}`,
+			matches: map[string]int{"current": 95, "left": 80, "cold": 0},
+			want:    []string{"current"},
+		},
+		{
+			name:    "keeps endpoints tied for the longest match",
+			config:  `{"affinityThreshold": 0.6, "maxTTFTPenaltyMs": 0, "deepestOnly": true}`,
+			matches: map[string]int{"a": 95, "b": 95, "left": 80},
+			want:    []string{"a", "b"},
+		},
+		{
+			name:    "a longest match under the threshold is not sticky",
+			config:  `{"affinityThreshold": 0.6, "maxTTFTPenaltyMs": 0, "deepestOnly": true}`,
+			matches: map[string]int{"a": 50, "b": 10},
+			want:    []string{"a", "b"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			plugin, err := Factory("test", fwkplugin.StrictDecoder([]byte(tt.config)), nil)
+			require.NoError(t, err)
+
+			var endpoints []fwksched.Endpoint
+			for name, match := range tt.matches {
+				endpoints = append(endpoints, makeEndpoint(name, match, 10, 0, 0))
+			}
+
+			var got []string
+			for _, ep := range plugin.(*Plugin).Filter(context.Background(), nil, endpoints) {
+				got = append(got, ep.GetMetadata().ID.Name)
+			}
+			assert.ElementsMatch(t, tt.want, got)
+		})
+	}
+}
+
+// An overloaded longest match releases the request to the shorter matches too.
+func TestFilter_DeepestOnlyLoadOverride(t *testing.T) {
+	p := newTestPlugin(Config{AffinityThreshold: 0.60, DeepestOnly: true, MaxTTFTPenaltyMs: 100, TTFTSource: TTFTSourcePrefillThroughput, PeakPrefillThroughput: 1000})
+	endpoints := []fwksched.Endpoint{
+		makeEndpoint("current", 95, 10, 500, -1),
+		makeEndpoint("left", 80, 10, 50, -1),
+		makeEndpoint("cold", 0, 10, 450, -1),
+	}
+	result := p.Filter(context.Background(), nil, endpoints)
+	assert.Len(t, result, 3, "a shorter match counts as a spillover target")
 }
 
 func TestFilter_TTFTPenaltyBreaksStickiness(t *testing.T) {

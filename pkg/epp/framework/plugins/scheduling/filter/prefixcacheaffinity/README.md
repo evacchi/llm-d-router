@@ -55,6 +55,10 @@ Can be instantiated multiple times with different thresholds (e.g., 0.99 for glo
 ## Behavior
 
 - Keep only endpoints with prefix cache score >= `affinityThreshold`
+- With `deepestOnly`, of those keep only the ones with the highest score. After a break moves a
+  conversation, the endpoint it left still holds most of the prefix; without `deepestOnly` both
+  stay sticky and later turns alternate between them. Shorter matches count as non-sticky in the
+  TTFT load gate
 - If no endpoints pass, all are kept (no-op)
 - With probability `explorationProbability` (default 0, disabled), skip the gate entirely for exploration
 - TTFT load gate: if best sticky endpoint's TTFT exceeds best eligible non-sticky by more than
@@ -137,6 +141,7 @@ documents the strategy and its calibration.
 | Parameter | Type | Required | Default | Description |
 | ----------- | ------ | ---------- | --------- | ------------- |
 | `affinityThreshold` | `float64` | No | `0.80` | Prefix cache score threshold for stickiness |
+| `deepestOnly` | `bool` | No | `false` | Keep only the endpoints with the highest prefix cache score sticky |
 | `explorationProbability` | `float64` | No | `0` | Probability of skipping the gate |
 | `maxTTFTPenaltyMs` | `float64` | No | `18000` | Max TTFT penalty (ms) before breaking stickiness. 0 = always stick |
 | `ttftSource` | `string` | No | `prefillThroughput` | TTFT source for the load gate: `prefillThroughput` or `latencyPredictor` |

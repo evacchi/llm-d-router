@@ -134,6 +134,11 @@ type Config struct {
 	// is kept. Set to 0 to disable. Default: 0.85.
 	MaxColdKVCacheUsage float64 `json:"maxColdKVCacheUsage,omitempty"`
 
+	// DeepestOnly narrows the sticky endpoints to the longest match. Without it, an
+	// endpoint a conversation moved away from stays sticky, and later turns
+	// alternate between the two. Default: false.
+	DeepestOnly bool `json:"deepestOnly,omitempty"`
+
 	PrefixMatchInfoProducerName       string `json:"prefixMatchInfoProducerName,omitempty"`
 	LatencyPredictionInfoProducerName string `json:"latencyPredictionInfoProducerName,omitempty"`
 	InFlightLoadProducerName          string `json:"inFlightLoadProducerName,omitempty"`
@@ -297,9 +302,10 @@ func (p *Plugin) Filter(ctx context.Context, request *fwksched.InferenceRequest,
 	}
 
 	// Find sticky and non-sticky endpoints.
+	threshold := p.stickyThreshold(endpoints)
 	var sticky, nonSticky []fwksched.Endpoint
 	for _, ep := range endpoints {
-		if p.prefixCacheScore(ep) >= p.config.AffinityThreshold {
+		if p.prefixCacheScore(ep) >= threshold {
 			sticky = append(sticky, ep)
 		} else {
 			nonSticky = append(nonSticky, ep)
@@ -350,6 +356,20 @@ func (p *Plugin) Filter(ctx context.Context, request *fwksched.InferenceRequest,
 		"affinityThreshold", p.config.AffinityThreshold, "sticky", len(sticky), "total", len(endpoints))
 	p.decide(request, span, outcomeSticky)
 	return sticky
+}
+
+// stickyThreshold returns the lowest prefix cache score of a sticky endpoint:
+// AffinityThreshold, raised to the best score when DeepestOnly is set.
+func (p *Plugin) stickyThreshold(endpoints []fwksched.Endpoint) float64 {
+	threshold := p.config.AffinityThreshold
+	if !p.config.DeepestOnly {
+		return threshold
+	}
+
+	for _, ep := range endpoints {
+		threshold = max(threshold, p.prefixCacheScore(ep))
+	}
+	return threshold
 }
 
 // decide records the outcome. With pairing on, a repeat call for the same

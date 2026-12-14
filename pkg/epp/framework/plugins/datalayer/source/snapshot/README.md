@@ -22,6 +22,9 @@ metrics/admin server; see [snapshot_api.md](../../../../../../../docs/snapshot_a
     has for a scrape source. Extractors paired with the source read the
     entry instead of a scraped response.
 
+A metric missing from an entry is cleared on the endpoint; see
+[Metrics and scorers](../../../../../../../docs/snapshot_api.md#metrics-and-scorers).
+
 A snapshot is the full endpoint set. Endpoints leave only when a snapshot
 omits them. Endpoints fed this way are not scraped.
 

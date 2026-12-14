@@ -54,12 +54,41 @@ with the caller: who pushes, how often, and from which sites.
 | `labels`, `attributes` | no | As in a file-discovery entry. |
 | `phase` | no | `Available`, `Pending`, `Degraded` or `Unavailable`. Default `Available`. |
 | `metrics.kvCacheUsage` | no | KV-cache utilization, a 0..1 ratio. Clamped to 0..1. |
-| `metrics.waitingQueueSize` | no | Raw count of queued requests. Truncated to an integer. |
-| `metrics.runningRequests` | no | Raw count of running requests. Truncated to an integer. |
+| `metrics.waitingQueueSize` | no | Queued requests. May be fractional, for example an average per pod. |
+| `metrics.runningRequests` | no | Running requests. May be fractional. |
 
 Unknown JSON fields are ignored, so a caller can add fields ahead of the EPP.
 Every metric is optional. Duplicate endpoints within one snapshot are
 refused.
+
+## Metrics and scorers
+
+`endpoint-attribute-scorer` ranks fractional counts. `queue-scorer`,
+`running-requests-size-scorer` and the other consumers of the core `Metrics`
+read counts truncated to an integer, so 0.9 and 0.1 tie.
+
+```yaml
+plugins:
+  - type: endpoint-attribute-scorer
+    name: site-queue
+    parameters:
+      attributeKey: WaitingQueueSize # or RunningRequestsSize
+      algorithm:
+        type: linear_lower_is_better
+```
+
+One push without a metric, or with a negative value for it, clears the metric:
+
+| Consumer | Effect on the endpoint |
+|---|---|
+| `endpoint-attribute-scorer` | Scores 0 for the cleared metric. Other metrics keep their score. |
+| Scorers on the core `Metrics` | Unscored for every metric, as if never measured, until a push carries all metrics sent earlier. |
+| Pool average gauges | Left out, like an endpoint with stale metrics. |
+| `utilization-filter`, per-endpoint queue gauge | Read 0: they do not check whether the endpoint was measured. |
+
+A metric never sent for an endpoint does not affect its other metrics, but
+consumers of the core `Metrics` read it as 0. Do not configure a core scorer
+for a metric that some endpoints never send.
 
 A snapshot replaces the full endpoint set. Endpoints the snapshot lists are
 upserted; endpoints the EPP tracks but the snapshot omits are deleted; then
@@ -87,7 +116,7 @@ the plugin) stops being served and polls for that endpoint fail until the
 next push. An entry whose phase is `Unavailable` fails its polls.
 
 Endpoints fed this way are not scraped. `UpdateTime` advances once per
-extracted push, so push more often than the staleness thresholds of the
+extracted push that carries metrics, so push more often than the staleness thresholds of the
 configured consumers.
 
 Extraction lags a push by at most one tick (`--refresh-metrics-interval`).

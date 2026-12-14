@@ -23,6 +23,7 @@ import (
 	"context"
 	"encoding/json"
 	"math"
+	"slices"
 	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -77,51 +78,70 @@ func (ext *Extractor) Produces() map[fwkplugin.DataKey]any {
 	}
 }
 
-// Extract writes the entry's metrics into the endpoint's core Metrics and
-// sets UpdateTime to the extraction time when at least one metric was
-// observed. A metric absent from the entry keeps its previous value, and its
-// sample time does not advance.
+// Extract writes the entry's metrics into the endpoint's core Metrics. A metric
+// absent from the entry loses its attribute and sample.
+//
+// Metrics has one UpdateTime for all its fields and no way to mark a single one
+// absent: a cleared queue would read as an empty one. UpdateTime is therefore
+// zero, as on an endpoint never measured, while a metric sent earlier is absent.
 func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcesnapshot.SnapshotEntry]) error {
 	ep := in.Endpoint
-	entry := in.Payload
-	current := ep.GetMetrics()
-	clone := current.Clone()
+	clone := ep.GetMetrics().Clone()
+
+	m := in.Payload.Metrics
+	if m == nil {
+		m = &sourcesnapshot.MetricValues{}
+	}
 
 	extractionTime := time.Now()
-	samples := fwkdl.NewScalarSampleUpdate(clone.ScalarSamples, sampleOrigin, extractionTime, 0)
-	updated := false
+	// No previous samples: an entry carries every metric the endpoint has.
+	samples := fwkdl.NewScalarSampleUpdate(nil, sampleOrigin, extractionTime, 0)
+	updated, cleared := false, false
 
-	if m := entry.Metrics; m != nil {
-		if value, ok := validRatio(m.KVCacheUsage); ok {
-			clone.KVCacheUsagePercent = value
-			putBuiltinScalarAttribute(ep, extractormetrics.KVCacheUsagePercentKey, value)
-			samples.Observe(fwkdl.ScalarFieldKVCacheUsagePercent, value)
-			updated = true
-		}
-		if value, ok := validCount(m.WaitingQueueSize); ok {
-			clone.WaitingQueueSize = value
-			putBuiltinScalarAttribute(ep, extractormetrics.WaitingQueueSizeKey, float64(value))
-			samples.Observe(fwkdl.ScalarFieldWaitingQueueSize, float64(value))
-			updated = true
-		}
-		if value, ok := validCount(m.RunningRequests); ok {
-			clone.RunningRequestsSize = value
-			putBuiltinScalarAttribute(ep, extractormetrics.RunningRequestsSizeKey, float64(value))
-			samples.Observe(fwkdl.ScalarFieldRunningRequestsSize, float64(value))
-			updated = true
-		}
+	if value, ok := validRatio(m.KVCacheUsage); ok {
+		clone.KVCacheUsagePercent = value
+		putBuiltinScalarAttribute(ep, extractormetrics.KVCacheUsagePercentKey, value)
+		samples.Observe(fwkdl.ScalarFieldKVCacheUsagePercent, value)
+		updated = true
+	} else if clearBuiltinAttribute(ep, extractormetrics.KVCacheUsagePercentKey) {
+		clone.KVCacheUsagePercent = 0
+		cleared = true
+	}
+
+	// Core counts are integers; the attribute and the sample keep the fraction.
+	if value, ok := validCount(m.WaitingQueueSize); ok {
+		clone.WaitingQueueSize = int(value)
+		putBuiltinScalarAttribute(ep, extractormetrics.WaitingQueueSizeKey, value)
+		samples.Observe(fwkdl.ScalarFieldWaitingQueueSize, value)
+		updated = true
+	} else if clearBuiltinAttribute(ep, extractormetrics.WaitingQueueSizeKey) {
+		clone.WaitingQueueSize = 0
+		cleared = true
+	}
+
+	if value, ok := validCount(m.RunningRequests); ok {
+		clone.RunningRequestsSize = int(value)
+		putBuiltinScalarAttribute(ep, extractormetrics.RunningRequestsSizeKey, value)
+		samples.Observe(fwkdl.ScalarFieldRunningRequestsSize, value)
+		updated = true
+	} else if clearBuiltinAttribute(ep, extractormetrics.RunningRequestsSizeKey) {
+		clone.RunningRequestsSize = 0
+		cleared = true
+	}
+
+	if !updated && !cleared {
+		return nil
 	}
 
 	clone.ScalarSamples = samples.Result()
-	if updated {
-		clone.UpdateTime = extractionTime
-		if trace := log.FromContext(ctx).V(logutil.TRACE); trace.Enabled() {
-			trace.Info("Refreshed metrics from snapshot", "endpoint", ep.GetMetadata().ID, "metrics", clone)
-		}
+	clone.UpdateTime = extractionTime
+	if cleared {
+		clone.UpdateTime = time.Time{}
 	}
-	if updated || clone.ScalarSamples != current.ScalarSamples {
-		ep.UpdateMetrics(clone)
+	if trace := log.FromContext(ctx).V(logutil.TRACE); trace.Enabled() {
+		trace.Info("Refreshed metrics from snapshot", "endpoint", ep.GetMetadata().ID, "metrics", clone)
 	}
+	ep.UpdateMetrics(clone)
 	return nil
 }
 
@@ -137,17 +157,16 @@ func validRatio(v *float64) (float64, bool) {
 	return min(*v, 1), true
 }
 
-// validCount reports the value of a raw count metric, truncated like a
-// scraped gauge, or false when the value is non-finite or negative and the
-// metric is dropped.
-func validCount(v *float64) (int, bool) {
+// validCount reports the value of a raw count metric, or false when the value
+// is absent, non-finite or negative and the metric is dropped.
+func validCount(v *float64) (float64, bool) {
 	if v == nil {
 		return 0, false
 	}
 	if math.IsNaN(*v) || math.IsInf(*v, 0) || *v < 0 {
 		return 0, false
 	}
-	return int(*v), true
+	return *v, true
 }
 
 // putBuiltinScalarAttribute writes the built-in scalar metric attribute the
@@ -155,4 +174,20 @@ func validCount(v *float64) (int, bool) {
 func putBuiltinScalarAttribute(ep fwkdl.Endpoint, key string, value float64) {
 	slot := fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.ScalarMetricDataKey(key))
 	slot.Put(ep.GetAttributes(), attrmetrics.ScalarMetricValue(value))
+}
+
+// clearBuiltinAttribute makes the attribute read as absent and reports whether
+// the endpoint ever had it. The key stays in the map, so later entries without
+// the metric report true too.
+func clearBuiltinAttribute(ep fwkdl.Endpoint, key string) bool {
+	dataKey := attrmetrics.ScalarMetricDataKey(key)
+	attrs := ep.GetAttributes()
+	if !slices.Contains(attrs.Keys(), dataKey) {
+		return false
+	}
+
+	// AttributeMap has no delete; a dynamic attribute resolving to nil is absent.
+	absent := &fwkdl.DynamicAttribute{Get: func() fwkdl.Cloneable { return nil }}
+	fwkdl.NewSlot[*fwkdl.DynamicAttribute](dataKey).Put(attrs, absent)
+	return true
 }

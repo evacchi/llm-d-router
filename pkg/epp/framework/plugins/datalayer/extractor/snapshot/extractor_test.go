@@ -18,7 +18,11 @@ package snapshot
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"math"
+	"slices"
+	"strings"
 	"testing"
 
 	dto "github.com/prometheus/client_model/go"
@@ -26,10 +30,15 @@ import (
 	"k8s.io/utils/ptr"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/metrics"
 	sourcemetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/metrics"
 	sourcesnapshot "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/snapshot"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/endpointattribute"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/kvcacheutilization"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/queuedepth"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/runningrequests"
 )
 
 func newEndpoint() fwkdl.Endpoint {
@@ -106,23 +115,122 @@ func TestExtractWithoutMetricsLeavesEndpointUntouched(t *testing.T) {
 	require.False(t, ok)
 }
 
-func TestExtractDropsInvalidValuesAndKeepsPrevious(t *testing.T) {
+func scheduledEndpoint(name string, ep fwkdl.Endpoint) fwksched.Endpoint {
+	return fwksched.NewEndpoint(&fwkdl.EndpointMetadata{Name: name}, ep.GetMetrics(), ep.GetAttributes())
+}
+
+func newAttributeScorer(t *testing.T, key string) fwksched.Scorer {
+	t.Helper()
+	params := fmt.Sprintf(`{"attributeKey": %q, "algorithm": {"type": "linear_lower_is_better"}}`, key)
+	p, err := endpointattribute.EndpointAttributeScorerFactory("", json.NewDecoder(strings.NewReader(params)), nil)
+	require.NoError(t, err)
+	return p.(fwksched.Scorer)
+}
+
+func TestExtractFractionsRankEndpoints(t *testing.T) {
+	ext := newExtractor(t)
+	busyEP, idleEP := newEndpoint(), newEndpoint()
+	extract(t, ext, busyEP, payload(nil, ptr.To(0.9), ptr.To(1.8)))
+	extract(t, ext, idleEP, payload(nil, ptr.To(0.1), ptr.To(1.2)))
+
+	for _, key := range []string{metrics.WaitingQueueSizeKey, metrics.RunningRequestsSizeKey} {
+		busy, idle := scheduledEndpoint("busy", busyEP), scheduledEndpoint("idle", idleEP)
+		scores := newAttributeScorer(t, key).Score(t.Context(), nil, []fwksched.Endpoint{busy, idle})
+		require.Equal(t, map[fwksched.Endpoint]float64{busy: 0, idle: 1}, scores, key)
+	}
+}
+
+func TestExtractClearsAbsentMetrics(t *testing.T) {
+	tests := []struct {
+		name   string
+		values *sourcesnapshot.MetricValues
+		// present lists the metrics that stay readable after the push.
+		present []string
+	}{
+		{name: "no_metrics"},
+		{name: "empty_metrics", values: &sourcesnapshot.MetricValues{}},
+		{
+			name:    "queue_omitted",
+			values:  &sourcesnapshot.MetricValues{KVCacheUsage: ptr.To(0.9), RunningRequests: ptr.To(9.0)},
+			present: []string{metrics.KVCacheUsagePercentKey, metrics.RunningRequestsSizeKey},
+		},
+		{
+			name:    "running_omitted",
+			values:  &sourcesnapshot.MetricValues{KVCacheUsage: ptr.To(0.9), WaitingQueueSize: ptr.To(9.0)},
+			present: []string{metrics.KVCacheUsagePercentKey, metrics.WaitingQueueSizeKey},
+		},
+		{
+			name:    "kv_cache_omitted",
+			values:  &sourcesnapshot.MetricValues{WaitingQueueSize: ptr.To(9.0), RunningRequests: ptr.To(9.0)},
+			present: []string{metrics.WaitingQueueSizeKey, metrics.RunningRequestsSizeKey},
+		},
+		{
+			name:   "non_finite",
+			values: &sourcesnapshot.MetricValues{KVCacheUsage: ptr.To(math.NaN()), WaitingQueueSize: ptr.To(math.Inf(1)), RunningRequests: ptr.To(math.Inf(-1))},
+		},
+		{
+			name:   "negative",
+			values: &sourcesnapshot.MetricValues{KVCacheUsage: ptr.To(-0.1), WaitingQueueSize: ptr.To(-1.0), RunningRequests: ptr.To(-1.0)},
+		},
+	}
+	fields := map[string]fwkdl.ScalarField{
+		metrics.KVCacheUsagePercentKey: fwkdl.ScalarFieldKVCacheUsagePercent,
+		metrics.WaitingQueueSizeKey:    fwkdl.ScalarFieldWaitingQueueSize,
+		metrics.RunningRequestsSizeKey: fwkdl.ScalarFieldRunningRequestsSize,
+	}
+	coreScorers := []fwksched.Scorer{
+		queuedepth.NewQueueScorer(),
+		kvcacheutilization.NewKVCacheUtilizationScorer(),
+		runningrequests.NewRunningRequestsSizeScorer(),
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ext := newExtractor(t)
+			partialEP, fullEP := newEndpoint(), newEndpoint()
+			full := payload(ptr.To(0.5), ptr.To(2.0), ptr.To(4.0))
+			extract(t, ext, partialEP, full)
+			extract(t, ext, fullEP, full)
+
+			entry := full
+			entry.Metrics = tt.values
+			// The second push checks that a cleared metric stays cleared.
+			for range 2 {
+				extract(t, ext, partialEP, entry)
+
+				partial, other := scheduledEndpoint("partial", partialEP), scheduledEndpoint("full", fullEP)
+				endpoints := []fwksched.Endpoint{partial, other}
+				for key, field := range fields {
+					want := slices.Contains(tt.present, key)
+					_, ok := attrmetrics.ReadScalarMetricValue(partial, attrmetrics.ScalarMetricDataKey(key))
+					require.Equal(t, want, ok, key)
+					_, ok = partial.GetMetrics().ScalarSample(field)
+					require.Equal(t, want, ok, key)
+
+					scores := newAttributeScorer(t, key).Score(t.Context(), nil, endpoints)
+					require.Equal(t, map[fwksched.Endpoint]float64{partial: 0, other: 1}, scores, key)
+				}
+				for _, scorer := range coreScorers {
+					scores := scorer.Score(t.Context(), nil, endpoints)
+					require.NotContains(t, scores, partial, scorer.TypedName())
+					require.Contains(t, scores, other, scorer.TypedName())
+				}
+			}
+
+			extract(t, ext, partialEP, full)
+			require.True(t, partialEP.GetMetrics().Updated(), "a full push measures the endpoint again")
+			require.Equal(t, 2, partialEP.GetMetrics().WaitingQueueSize)
+		})
+	}
+}
+
+func TestExtractNeverSentMetricKeepsEndpointMeasured(t *testing.T) {
 	ext := newExtractor(t)
 	ep := newEndpoint()
-	extract(t, ext, ep, payload(ptr.To(0.5), ptr.To(2.0), ptr.To(4.0)))
-	before := ep.GetMetrics().Clone()
-
-	invalid := []sourcesnapshot.MetricValues{
-		{KVCacheUsage: ptr.To(math.NaN()), WaitingQueueSize: ptr.To(float64(math.Inf(1))), RunningRequests: ptr.To(-1.0)},
-		{KVCacheUsage: ptr.To(-0.1), WaitingQueueSize: ptr.To(-1.0), RunningRequests: ptr.To(float64(math.NaN()))},
-		{KVCacheUsage: ptr.To(float64(math.Inf(-1))), WaitingQueueSize: ptr.To(float64(math.NaN())), RunningRequests: ptr.To(float64(math.Inf(1)))},
-	}
-	for _, metrics := range invalid {
-		extract(t, ext, ep, payload(metrics.KVCacheUsage, metrics.WaitingQueueSize, metrics.RunningRequests))
-		got := ep.GetMetrics()
-		require.Equal(t, before.KVCacheUsagePercent, got.KVCacheUsagePercent)
-		require.Equal(t, before.WaitingQueueSize, got.WaitingQueueSize)
-		require.Equal(t, before.RunningRequestsSize, got.RunningRequestsSize)
+	for range 2 {
+		extract(t, ext, ep, payload(ptr.To(0.4), nil, nil))
+		scheduled := scheduledEndpoint("ep", ep)
+		scores := kvcacheutilization.NewKVCacheUtilizationScorer().Score(t.Context(), nil, []fwksched.Endpoint{scheduled})
+		require.Equal(t, map[fwksched.Endpoint]float64{scheduled: 0.6}, scores)
 	}
 }
 
@@ -137,13 +245,22 @@ func TestExtractClampsKVCacheUsageToUnitInterval(t *testing.T) {
 	require.Equal(t, 0.0, ep.GetMetrics().KVCacheUsagePercent)
 }
 
-func TestExtractTruncatesFractionalCounts(t *testing.T) {
+func TestExtractTruncatesOnlyCoreCounts(t *testing.T) {
 	ext := newExtractor(t)
 	ep := newEndpoint()
 	extract(t, ext, ep, payload(nil, ptr.To(3.9), ptr.To(5.7)))
 	m := ep.GetMetrics()
 	require.Equal(t, 3, m.WaitingQueueSize)
 	require.Equal(t, 5, m.RunningRequestsSize)
+
+	for field, want := range map[fwkdl.ScalarField]float64{
+		fwkdl.ScalarFieldWaitingQueueSize:    3.9,
+		fwkdl.ScalarFieldRunningRequestsSize: 5.7,
+	} {
+		sample, ok := m.ScalarSample(field)
+		require.True(t, ok, field)
+		require.Equal(t, want, sample.Value, field)
+	}
 }
 
 func TestExtractUpdateTimeOnlyAdvancesOnObservation(t *testing.T) {
@@ -156,11 +273,7 @@ func TestExtractUpdateTimeOnlyAdvancesOnObservation(t *testing.T) {
 	require.True(t, ep.GetMetrics().UpdateTime.IsZero())
 
 	extract(t, ext, ep, payload(ptr.To(0.1), nil, nil))
-	first := ep.GetMetrics().UpdateTime
-	require.False(t, first.IsZero())
-
-	extract(t, ext, ep, entry)
-	require.Equal(t, first, ep.GetMetrics().UpdateTime)
+	require.False(t, ep.GetMetrics().UpdateTime.IsZero())
 }
 
 func TestExtractDiscardsSamplesFromAnotherOrigin(t *testing.T) {
@@ -183,11 +296,11 @@ func TestExtractDiscardsSamplesFromAnotherOrigin(t *testing.T) {
 	_, ok := ep.GetMetrics().ScalarSample(fwkdl.ScalarFieldWaitingQueueSize)
 	require.True(t, ok)
 
-	// A snapshot poll that observes nothing drops the foreign-origin samples;
-	// the count itself is kept.
+	// A snapshot poll that observes nothing clears the foreign-origin values.
 	extract(t, newExtractor(t), ep, payload(nil, ptr.To(math.NaN()), nil))
 	m := ep.GetMetrics()
-	require.Equal(t, 3, m.WaitingQueueSize)
+	require.Zero(t, m.WaitingQueueSize)
+	require.False(t, m.Updated())
 	_, ok = m.ScalarSample(fwkdl.ScalarFieldWaitingQueueSize)
 	require.False(t, ok)
 

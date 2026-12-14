@@ -85,7 +85,7 @@ type Snapshot struct {
 }
 
 // SnapshotEntry is one endpoint in a snapshot. Metrics are optional; a metric
-// absent from an entry keeps its previous value on the endpoint.
+// absent from an entry is cleared on the endpoint.
 type SnapshotEntry struct {
 	Namespace  string            `json:"namespace"`
 	Name       string            `json:"name"`
@@ -98,7 +98,7 @@ type SnapshotEntry struct {
 }
 
 // MetricValues carries the raw, unnormalized values for one entry.
-// kvCacheUsage is a 0..1 ratio; the counts are raw counts.
+// kvCacheUsage is a 0..1 ratio; the counts may be fractional averages.
 type MetricValues struct {
 	KVCacheUsage     *float64 `json:"kvCacheUsage,omitempty"`
 	WaitingQueueSize *float64 `json:"waitingQueueSize,omitempty"`

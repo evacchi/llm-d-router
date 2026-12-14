@@ -46,11 +46,18 @@ type fakeClassifier struct {
 	result *fwksched.SchedulingResult
 	err    error
 	gotCtx *handlers.RequestContext
+	// tracked is set by ClassifyTracked.
+	tracked bool
 }
 
 func (f *fakeClassifier) ClassifyRequest(_ context.Context, reqCtx *handlers.RequestContext, body *fwkrequest.InferenceRequestBody) (*fwksched.SchedulingResult, error) {
 	f.gotCtx = reqCtx
 	return f.result, f.err
+}
+
+func (f *fakeClassifier) ClassifyTracked(ctx context.Context, reqCtx *handlers.RequestContext, body *fwkrequest.InferenceRequestBody) (*fwksched.SchedulingResult, error) {
+	f.tracked = true
+	return f.ClassifyRequest(ctx, reqCtx, body)
 }
 
 func classifyAPITestEndpoint(name, address, port string, labels map[string]string) fwksched.Endpoint {

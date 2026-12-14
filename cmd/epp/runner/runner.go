@@ -615,6 +615,10 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 			setupLog.Error(err, "Failed to setup classify API handler")
 			return nil, nil, err
 		}
+		if err = mgr.AddMetricsServerExtraHandler(runserver.OutcomesAPIPath, runserver.NewOutcomesAPIHandler(director)); err != nil {
+			setupLog.Error(err, "Failed to setup outcomes API handler")
+			return nil, nil, err
+		}
 	}
 
 	if err := serverRunner.SetupWithManager(mgr); err != nil {
@@ -693,6 +697,9 @@ func (r *Runner) newServerRunner(ctx context.Context, opts *runserver.Options, e
 	director := requestcontrol.NewDirectorWithConfig(ds, scheduler, admissionController, endpointCandidates, r.requestControlConfig, gknn.Name)
 	if requestEvictor != nil {
 		director.SetRequestEvictor(requestEvictor)
+	}
+	if opts.EnableClassifyAPI {
+		director.EnableOutcomes(ctx, opts.PluginStateStalenessThreshold)
 	}
 
 	serverRunner := runserver.NewExtProcServerRunner(opts, gknn, controllerCfg, ds, director,
@@ -1696,15 +1703,16 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		if opts.EnableEndpointsAPI {
 			endpointsAPI = runserver.NewEndpointsAPIHandler(ds, ready)
 		}
-		var classifyAPI http.Handler
+		var classifyAPI, outcomesAPI http.Handler
 		if opts.EnableClassifyAPI {
 			classifyAPI = runserver.NewClassifyAPIHandler(director, r.parserRegistry, opts.MaxRequestBodySize, ready)
+			outcomesAPI = runserver.NewOutcomesAPIHandler(director)
 		}
 		var snapshotAPI http.Handler
 		if applier, source := r.resolveSnapshotApplier(disc); applier != nil {
 			snapshotAPI = runserver.NewSnapshotAPIHandler(applier, source)
 		}
-		return serveMetrics(ctx, opts.MetricsPort, opts.EnablePprof, r.PluginHandle, endpointsAPI, classifyAPI, snapshotAPI)
+		return serveMetrics(ctx, opts.MetricsPort, opts.EnablePprof, r.PluginHandle, endpointsAPI, classifyAPI, outcomesAPI, snapshotAPI)
 	})
 	// A canceled context is the normal shutdown. Any other error ends the
 	// process with exit status 1 and is logged by runFileDiscovery. The error is
@@ -1737,8 +1745,9 @@ const metricsShutdownTimeout = 5 * time.Second
 // Go runtime/process metrics and silently omit every EPP metric.
 // endpointsAPI is served at runserver.EndpointsAPIPath when non-nil.
 // classifyAPI is served at runserver.ClassifyAPIPath+"/" when non-nil.
+// outcomesAPI is served at runserver.OutcomesAPIPath when non-nil.
 // snapshotAPI is served at runserver.SnapshotAPIPath when non-nil.
-func serveMetrics(ctx context.Context, port uint16, enablePprof bool, plugins fwkplugin.HandlePlugins, endpointsAPI http.Handler, classifyAPI http.Handler, snapshotAPI http.Handler) error {
+func serveMetrics(ctx context.Context, port uint16, enablePprof bool, plugins fwkplugin.HandlePlugins, endpointsAPI http.Handler, classifyAPI http.Handler, outcomesAPI http.Handler, snapshotAPI http.Handler) error {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.HandlerFor(ctrlmetrics.Registry, promhttp.HandlerOpts{EnableOpenMetrics: true}))
 	if enablePprof {
@@ -1752,6 +1761,9 @@ func serveMetrics(ctx context.Context, port uint16, enablePprof bool, plugins fw
 	}
 	if classifyAPI != nil {
 		mux.Handle(runserver.ClassifyAPIPath+"/", classifyAPI)
+	}
+	if outcomesAPI != nil {
+		mux.Handle(runserver.OutcomesAPIPath, outcomesAPI)
 	}
 	if snapshotAPI != nil {
 		mux.Handle(runserver.SnapshotAPIPath, snapshotAPI)

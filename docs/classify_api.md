@@ -14,7 +14,7 @@ It is meant for in-cluster clients that need the scheduling decision without the
 - replaying captured requests to see where they would have gone,
 - testing how the router scores candidates for a prompt.
 
-It is not for forwarding requests to a model server. Nothing is dispatched, rewritten, tracked, or reserved.
+It is not for forwarding requests to a model server. Nothing is dispatched, rewritten, or reserved. A caller that forwards the request itself can [report the outcome](#reporting-an-outcome) to have it stored.
 
 ## Query-only guarantees
 
@@ -40,6 +40,7 @@ Content-Type: application/json
 
 - Method: `POST` only. Other methods return `405` with an `Allow: POST` header.
 - Headers: the inference request's headers, as they would be sent to the inference server. The router derives the path and method from the URL; client-supplied `:path` and `:method` are ignored. Internal routing headers and the `Authorization` header are dropped before the request enters request processing.
+- Query: `track=true` tracks the request for an [outcome](#reporting-an-outcome). The rest of the query is ignored.
 - Body: the inference request body, exactly as it would be sent to the inference server. It is read and parsed but not forwarded.
 
 To restrict the decision to some endpoints, configure the [`allowed-endpoints-screener`](../pkg/epp/framework/plugins/requesthandling/screener/allowedendpoints/README.md) and list them in `x-llm-d-allowed-endpoints`.
@@ -82,13 +83,60 @@ The request is answered for the model named by `x-llm-d-model-name-rewrite`, whe
 - `profiles`: keyed by scheduling profile name. Each profile lists the endpoints in the order the router would try them; the first entry is where the request would go. A profile that produced no endpoints is omitted.
   - `name`, `namespace`, `address`, `port`, `rank`, `labels`: same shape as the entries of [`/v1/endpoints`](endpoints_api.md). `rank` is the port's index in the pool's target ports, or the data-parallel rank for data-parallel pods.
   - `score`: the candidate's score after the profile's scorers were applied; higher is preferred. Omitted when the profile does not score candidates.
+- `outcomeId`: present only with `track=true`.
 
 Until discovery finishes its initial sync (the InferencePool is synced in Kubernetes mode, or the discovery plugin reports ready), the endpoint returns `503` so clients do not read a not-yet-populated datastore as an empty pool; retry with backoff.
+
+## Reporting an outcome
+
+A classified request leaves no trace, so a repeated prompt never gains prefix affinity. A caller that sends the request itself can classify with `?track=true`, then report the endpoint it used and the status it got:
+
+```text
+POST /v1/outcomes/{outcomeId}
+Content-Type: application/json
+
+{"endpoint": {"namespace": "west", "name": "pool-a"}, "status": 200}
+```
+
+`endpoint` is named as in the classify response. `rank` is optional and defaults to 0. Any endpoint the router knows is accepted, including one the classify response did not list.
+
+| Reported status | Effect |
+| --- | --- |
+| `2xx` | The request is stored against the reported endpoint: PreRequest plugins run, then the end-of-response hooks. |
+| Any other | Nothing is stored. A `4xx` is a request the model server refused, so it holds no prefix for it. |
+
+| Answer | Meaning |
+| --- | --- |
+| `204` | Accepted. |
+| `400` | Invalid body or status, or an endpoint the router does not know. The id stays usable. |
+| `404` | The id is unknown, expired, evicted, or already reported. |
+| `405`, `413` | Method other than `POST`, body over 4 KiB. |
+| `500` | A PreRequest plugin failed. The id is spent. |
+
+- An id works once. It expires after 2 minutes, or after half of `--plugin-state-staleness-threshold` when that is shorter. Report when the response headers arrive rather than at the end of a long stream.
+- The router keeps at most 4096 ids and 64 MiB of prompt token IDs, and drops the oldest first. The request body is not kept.
+- An id is valid only on the replica that issued it, and is lost on restart.
+
+### Plugins
+
+PreRequest plugins and the end-of-response hooks run together when the outcome arrives. The hooks get the termination cause `not-observed`, so they take no latency or usage from it. ResponseHeader plugins do not run.
+
+| Plugins | Effect of a `2xx` outcome |
+| --- | --- |
+| Approximate and precise prefix, session affinity by session ID, rendezvous, no-hit LRU | Stored as for a forwarded request, except that generated text is not indexed. |
+| In-flight load, endpoint-health stall detection | Added and removed at once. The request is never visible as load. |
+| Latency observer, predicted latency, latency reporter, P2P TTFT | Nothing is learned. |
+| Multimodal encoder cache, LoRA residency | Nothing is learned: both need to see the response start. |
+| Session state, program-aware and weighted fair share, thunder-agent | The turn is counted without usage. Flow control does not run, so wait times are missing. |
+| Header, body, and token rewriting; disaggregation headers; token-based session affinity | No effect: they edit a request or response that the router does not send. |
+| Disaggregated profiles | Only the primary profile is stored. The caller does not say which prefill endpoint it used. |
+
+`endpoint-health-filter` does not learn from reported failures. It counts statuses in its ResponseHeader hook, which cannot run alone, and a `502` or `503` can come from the caller's gateway instead of the endpoint.
 
 ## Limitations
 
 - Admission is skipped: flow control and saturation shedding do not apply to a classified request.
-- PreRequest plugins do not run, so the EPP records no in-flight load for a classified request. Repeated classifications under load can return the same endpoint.
+- Without a reported outcome, PreRequest plugins do not run, so the EPP records no in-flight load for a classified request. Repeated classifications under load can return the same endpoint.
 - RequestHeader processors and data producers run, and then receive `RequestAbandoned` once the decision is made, so per-request state they hold is rolled back.
 - Scheduler metrics and spans are recorded for classified requests, exactly as for real requests.
 
@@ -115,6 +163,6 @@ Error responses carry a plain-text body, not the JSON envelope used on the data 
 
 ## Access control
 
-The endpoint shares the metrics/admin server with `/metrics`, pprof and `/v1/endpoints`, so the same exposure rules apply. When metrics endpoint authentication is enabled (`--metrics-endpoint-auth`, on by default), its authentication and authorization filters also cover this endpoint. The check is made against the request path, so a client's service account needs RBAC for `nonResourceURLs: ["/v1/classify/*"]` with verb `post`, in addition to sending its token. In file-discovery mode the metrics/admin server does not apply authentication.
+The endpoint shares the metrics/admin server with `/metrics`, pprof and `/v1/endpoints`, so the same exposure rules apply. When metrics endpoint authentication is enabled (`--metrics-endpoint-auth`, on by default), its authentication and authorization filters also cover this endpoint. The check is made against the request path, so a client's service account needs RBAC for `nonResourceURLs: ["/v1/classify/*"]`, and `"/v1/outcomes/*"` to report outcomes, with verb `post`, in addition to sending its token. In file-discovery mode the metrics/admin server does not apply authentication.
 
 The body can carry prompts. The router does not send them to any model server, but keep the metrics port restricted with a NetworkPolicy, and prefer sending synthetic rather than production prompts.

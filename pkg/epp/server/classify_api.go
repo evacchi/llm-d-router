@@ -23,6 +23,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -44,12 +45,16 @@ import (
 // --enable-classify-api is set.
 const ClassifyAPIPath = "/v1/classify"
 
+// trackParam is the query parameter that asks for an outcome ID.
+const trackParam = "track"
+
 // headerValueSeparator joins repeated header lines into one value.
 const headerValueSeparator = ","
 
 // requestClassifier is the part of the Director the classify API uses.
 type requestClassifier interface {
 	ClassifyRequest(ctx context.Context, reqCtx *handlers.RequestContext, body *fwkrequest.InferenceRequestBody) (*fwksched.SchedulingResult, error)
+	ClassifyTracked(ctx context.Context, reqCtx *handlers.RequestContext, body *fwkrequest.InferenceRequestBody) (*fwksched.SchedulingResult, error)
 }
 
 type classifyAPIResponse struct {
@@ -57,6 +62,8 @@ type classifyAPIResponse struct {
 	PrimaryProfile string                        `json:"primaryProfile"`
 	PrefillProfile string                        `json:"prefillProfile,omitempty"`
 	Profiles       map[string]classifyAPIProfile `json:"profiles"`
+	// OutcomeID is set only for a tracked request.
+	OutcomeID string `json:"outcomeId,omitempty"`
 }
 
 type classifyAPIProfile struct {
@@ -70,7 +77,7 @@ type classifyAPIEndpoint struct {
 
 // NewClassifyAPIHandler returns a POST-only handler that answers which
 // endpoints the scheduler picks for an inference request, without forwarding
-// or tracking it. maxBodySize of 0 means unlimited, matching
+// it. It tracks the request only when trackParam is true. maxBodySize of 0 means unlimited, matching
 // Options.MaxRequestBodySize. Until ready reports true it answers 503, so
 // clients never read a not-yet-populated datastore as an empty pool.
 func NewClassifyAPIHandler(classifier requestClassifier, parsers *handlers.ParserRegistry, maxBodySize int, ready func() bool) http.Handler {
@@ -88,6 +95,12 @@ func NewClassifyAPIHandler(classifier requestClassifier, parsers *handlers.Parse
 		headers, ok := classifyHeaders(r)
 		if !ok {
 			http.Error(w, "inference path is empty", http.StatusBadRequest)
+			return
+		}
+
+		tracked, err := wantsOutcome(r)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 
@@ -130,7 +143,11 @@ func NewClassifyAPIHandler(classifier requestClassifier, parsers *handlers.Parse
 		reqCtx.ObjectiveKey, _ = metadata.GetLowerCaseHeaderValue(headers, metadata.ObjectiveKey)
 		reqCtx.TargetModelName, _ = metadata.GetLowerCaseHeaderValue(headers, metadata.ModelNameRewriteKey)
 
-		result, err := classifier.ClassifyRequest(r.Context(), reqCtx, parseResult.Body)
+		classify := classifier.ClassifyRequest
+		if tracked {
+			classify = classifier.ClassifyTracked
+		}
+		result, err := classify(r.Context(), reqCtx, parseResult.Body)
 		if err != nil {
 			writeClassifyError(w, err)
 			return
@@ -144,10 +161,27 @@ func NewClassifyAPIHandler(classifier requestClassifier, parsers *handlers.Parse
 		}
 		logger.V(logging.DEFAULT).Info("EPP classified request", "requestID", reqCtx.Request.ID, "primaryEndpoint", primaryEndpoint)
 
-		if err := writeJSON(w, http.StatusOK, newClassifyResponse(result, reqCtx.TargetModelName)); err != nil {
+		resp := newClassifyResponse(result, reqCtx.TargetModelName)
+		if tracked {
+			resp.OutcomeID = reqCtx.Request.ID
+		}
+		if err := writeJSON(w, http.StatusOK, resp); err != nil {
 			http.Error(w, fmt.Sprintf("failed to encode classify response: %v", err), http.StatusInternalServerError)
 		}
 	})
+}
+
+// wantsOutcome reports whether the caller asked for an outcome ID.
+func wantsOutcome(r *http.Request) (bool, error) {
+	value := r.URL.Query().Get(trackParam)
+	if value == "" {
+		return false, nil
+	}
+	tracked, err := strconv.ParseBool(value)
+	if err != nil {
+		return false, fmt.Errorf("query parameter %q must be true or false", trackParam)
+	}
+	return tracked, nil
 }
 
 // classifyHeaders builds the request headers the Director expects. It reports

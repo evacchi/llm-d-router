@@ -58,6 +58,7 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 )
 
 const (
@@ -616,7 +617,7 @@ func TestServeMetrics_ServesPluginState(t *testing.T) {
 	port, err := fwknet.GetFreePort()
 	require.NoError(t, err)
 	errCh := make(chan error, 1)
-	go func() { errCh <- serveMetrics(ctx, uint16(port), false, handle, nil, nil, nil) }() //#nosec -- port is an OS-assigned ephemeral TCP port, always <= 65535
+	go func() { errCh <- serveMetrics(ctx, uint16(port), false, handle, nil, nil, nil, nil) }() //#nosec -- port is an OS-assigned ephemeral TCP port, always <= 65535
 
 	url := fmt.Sprintf("http://127.0.0.1:%d%s", port, runserver.PluginStateDebugPath)
 	client := &http.Client{Timeout: 2 * time.Second}
@@ -668,7 +669,7 @@ func TestServeMetrics_EndpointsAPIOptIn(t *testing.T) {
 			require.NoError(t, err)
 			errCh := make(chan error, 1)
 			go func() {
-				errCh <- serveMetrics(ctx, uint16(port), false, testutils.NewTestHandle(ctx), endpointsAPI, nil, nil)
+				errCh <- serveMetrics(ctx, uint16(port), false, testutils.NewTestHandle(ctx), endpointsAPI, nil, nil, nil)
 			}() //#nosec -- port is an OS-assigned ephemeral TCP port, always <= 65535
 
 			url := fmt.Sprintf("http://127.0.0.1:%d%s", port, runserver.EndpointsAPIPath)
@@ -719,7 +720,7 @@ func TestServeMetrics_SnapshotAPIOptIn(t *testing.T) {
 			require.NoError(t, err)
 			errCh := make(chan error, 1)
 			go func() {
-				errCh <- serveMetrics(ctx, uint16(port), false, testutils.NewTestHandle(ctx), nil, nil, snapshotAPI)
+				errCh <- serveMetrics(ctx, uint16(port), false, testutils.NewTestHandle(ctx), nil, nil, nil, snapshotAPI)
 			}() //#nosec -- port is an OS-assigned ephemeral TCP port, always <= 65535
 
 			url := fmt.Sprintf("http://127.0.0.1:%d%s", port, runserver.SnapshotAPIPath)
@@ -987,32 +988,43 @@ func (stubClassifyClassifier) ClassifyRequest(_ context.Context, _ *handlers.Req
 	return &fwksched.SchedulingResult{PrimaryProfileName: "default", ProfileResults: map[string]*fwksched.ProfileRunResult{}}, nil
 }
 
-// TestServeMetrics_ClassifyAPIOptIn checks the classify API is only served on
-// the metrics server when a handler is passed (--enable-classify-api).
+func (s stubClassifyClassifier) ClassifyTracked(ctx context.Context, reqCtx *handlers.RequestContext, body *fwkrequest.InferenceRequestBody) (*fwksched.SchedulingResult, error) {
+	return s.ClassifyRequest(ctx, reqCtx, body)
+}
+
+type stubOutcomeReporter struct{}
+
+func (stubOutcomeReporter) ReportOutcome(context.Context, requestcontrol.Outcome) error { return nil }
+
+// TestServeMetrics_ClassifyAPIOptIn checks the classify and outcomes APIs are
+// only served on the metrics server when a handler is passed
+// (--enable-classify-api).
 func TestServeMetrics_ClassifyAPIOptIn(t *testing.T) {
 	tests := []struct {
-		name       string
-		enabled    bool
-		wantStatus int
+		name              string
+		enabled           bool
+		wantStatus        int
+		wantOutcomeStatus int
 	}{
-		{name: "disabled by default", enabled: false, wantStatus: http.StatusNotFound},
-		{name: "enabled", enabled: true, wantStatus: http.StatusOK},
+		{name: "disabled by default", enabled: false, wantStatus: http.StatusNotFound, wantOutcomeStatus: http.StatusNotFound},
+		{name: "enabled", enabled: true, wantStatus: http.StatusOK, wantOutcomeStatus: http.StatusNoContent},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 
-			var classifyAPI http.Handler
+			var classifyAPI, outcomesAPI http.Handler
 			if tc.enabled {
 				parsers := handlers.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 				classifyAPI = runserver.NewClassifyAPIHandler(stubClassifyClassifier{}, parsers, 0, func() bool { return true })
+				outcomesAPI = runserver.NewOutcomesAPIHandler(stubOutcomeReporter{})
 			}
 			port, err := fwknet.GetFreePort()
 			require.NoError(t, err)
 			errCh := make(chan error, 1)
 			go func() {
-				errCh <- serveMetrics(ctx, uint16(port), false, testutils.NewTestHandle(ctx), nil, classifyAPI, nil)
+				errCh <- serveMetrics(ctx, uint16(port), false, testutils.NewTestHandle(ctx), nil, classifyAPI, outcomesAPI, nil)
 			}() //#nosec -- port is an OS-assigned ephemeral TCP port, always <= 65535
 
 			url := fmt.Sprintf("http://127.0.0.1:%d%s/v1/chat/completions", port, runserver.ClassifyAPIPath)
@@ -1033,6 +1045,12 @@ func TestServeMetrics_ClassifyAPIOptIn(t *testing.T) {
 				return true
 			}, 2*time.Second, 20*time.Millisecond, "metrics server should accept connections")
 			assert.Equal(t, tc.wantStatus, status)
+
+			outcomeURL := fmt.Sprintf("http://127.0.0.1:%d%sid", port, runserver.OutcomesAPIPath)
+			resp, err := client.Post(outcomeURL, "application/json", strings.NewReader(`{"endpoint":{"name":"a"},"status":200}`))
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			assert.Equal(t, tc.wantOutcomeStatus, resp.StatusCode)
 
 			cancel()
 			require.NoError(t, <-errCh)

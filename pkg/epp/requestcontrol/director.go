@@ -206,6 +206,10 @@ type Director struct {
 	// reasons already warned for sanitized Coordinator transfer parameters,
 	// ensuring each reason logs at most once per Director.
 	warnedCoordinatorStrip atomic.Uint32
+
+	// outcomes, when set, holds the classified requests that wait for
+	// ReportOutcome.
+	outcomes *outcomeTracker
 }
 
 // getInferenceObjective fetches the inferenceObjective from the datastore otherwise creates a new one based on reqCtx.
@@ -238,6 +242,9 @@ const (
 	// dispatchQuery schedules only. It skips admission and stops before
 	// PreRequest, so producers receive RequestAbandoned.
 	dispatchQuery
+	// dispatchTrack is dispatchQuery without RequestAbandoned: producer state
+	// waits for ReportOutcome.
+	dispatchTrack
 )
 
 // HandleRequest orchestrates the request lifecycle.
@@ -525,6 +532,10 @@ func (d *Director) handleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	reqCtx.SchedulingRequest.SchedulingResult = result
 	// The deferred releaseProducerState rolls back producer state.
 	if mode == dispatchQuery {
+		return reqCtx, nil
+	}
+	if mode == dispatchTrack {
+		reachedPreRequest = true
 		return reqCtx, nil
 	}
 

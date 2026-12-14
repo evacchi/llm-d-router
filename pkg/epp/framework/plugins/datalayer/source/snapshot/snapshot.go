@@ -85,12 +85,13 @@ type Snapshot struct {
 }
 
 // SnapshotEntry is one endpoint in a snapshot. Metrics are optional; a metric
-// absent from an entry is cleared on the endpoint.
+// absent from an entry is cleared on the endpoint. Address and Port are needed
+// only when something in the EPP or a proxy behind it connects to the endpoint.
 type SnapshotEntry struct {
 	Namespace  string            `json:"namespace"`
 	Name       string            `json:"name"`
-	Address    string            `json:"address"`
-	Port       string            `json:"port"`
+	Address    string            `json:"address,omitempty"`
+	Port       string            `json:"port,omitempty"`
 	Labels     map[string]string `json:"labels,omitempty"`
 	Attributes map[string]string `json:"attributes,omitempty"`
 	Phase      string            `json:"phase,omitempty"`
@@ -158,12 +159,14 @@ func (e *SnapshotEntry) validate() error {
 	if e.Name == "" {
 		return rejectf(metrics.SnapshotRejectionMalformed, "endpoint in namespace %q: name is required", e.Namespace)
 	}
-	if e.Address == "" {
-		return rejectf(metrics.SnapshotRejectionMalformed, "endpoint %s: address is required", e.id())
+	if (e.Address == "") != (e.Port == "") {
+		return rejectf(metrics.SnapshotRejectionMalformed, "endpoint %s: address and port go together", e.id())
 	}
-	port, err := strconv.Atoi(e.Port)
-	if err != nil || port < 1 || port > 65535 {
-		return rejectf(metrics.SnapshotRejectionMalformed, "endpoint %s: invalid port %q", e.id(), e.Port)
+	if e.Port != "" {
+		port, err := strconv.Atoi(e.Port)
+		if err != nil || port < 1 || port > 65535 {
+			return rejectf(metrics.SnapshotRejectionMalformed, "endpoint %s: invalid port %q", e.id(), e.Port)
+		}
 	}
 	switch e.Phase {
 	case "", phaseAvailable, phasePending, phaseDegraded, phaseUnavailable:
@@ -328,12 +331,16 @@ func (s *SnapshotSource) ApplySnapshot(ctx context.Context, body []byte) (ApplyR
 }
 
 func endpointMetadata(entry *SnapshotEntry) *fwkdl.EndpointMetadata {
+	metricsHost := ""
+	if entry.Address != "" {
+		metricsHost = net.JoinHostPort(entry.Address, entry.Port)
+	}
 	return &fwkdl.EndpointMetadata{
 		ID:          entry.id(),
 		Name:        entry.Name,
 		Address:     entry.Address,
 		Port:        entry.Port,
-		MetricsHost: net.JoinHostPort(entry.Address, entry.Port),
+		MetricsHost: metricsHost,
 		Labels:      entry.Labels,
 		Attributes:  entry.Attributes,
 	}

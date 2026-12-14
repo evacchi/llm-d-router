@@ -140,8 +140,9 @@ func TestDecodeSnapshot(t *testing.T) {
 		{name: "unknown fields ignored", body: `{"version":1,"future":{"x":1},"endpoints":[{"namespace":"n","name":"n","address":"a","port":"1","newField":true}]}`},
 		{name: "missing namespace", body: `{"version":1,"endpoints":[{"name":"n","address":"a","port":"1"}]}`, wantErr: "namespace is required", reason: metrics.SnapshotRejectionMalformed},
 		{name: "missing name", body: `{"version":1,"endpoints":[{"namespace":"ns","address":"a","port":"1"}]}`, wantErr: "name is required", reason: metrics.SnapshotRejectionMalformed},
-		{name: "missing address", body: `{"version":1,"endpoints":[{"namespace":"ns","name":"n","port":"1"}]}`, wantErr: "address is required", reason: metrics.SnapshotRejectionMalformed},
-		{name: "missing port", body: `{"version":1,"endpoints":[{"namespace":"ns","name":"n","address":"a"}]}`, wantErr: "invalid port", reason: metrics.SnapshotRejectionMalformed},
+		{name: "no address or port", body: `{"version":1,"endpoints":[{"namespace":"ns","name":"n"}]}`},
+		{name: "port without address", body: `{"version":1,"endpoints":[{"namespace":"ns","name":"n","port":"1"}]}`, wantErr: "address and port go together", reason: metrics.SnapshotRejectionMalformed},
+		{name: "address without port", body: `{"version":1,"endpoints":[{"namespace":"ns","name":"n","address":"a"}]}`, wantErr: "address and port go together", reason: metrics.SnapshotRejectionMalformed},
 		{name: "non-numeric port", body: `{"version":1,"endpoints":[{"namespace":"ns","name":"n","address":"a","port":"http"}]}`, wantErr: "invalid port", reason: metrics.SnapshotRejectionMalformed},
 		{name: "port out of range", body: `{"version":1,"endpoints":[{"namespace":"ns","name":"n","address":"a","port":"65536"}]}`, wantErr: "invalid port", reason: metrics.SnapshotRejectionMalformed},
 		{name: "unknown phase", body: `{"version":1,"endpoints":[{"namespace":"ns","name":"n","address":"a","port":"1","phase":"Warmup"}]}`, wantErr: "unknown phase", reason: metrics.SnapshotRejectionMalformed},
@@ -223,6 +224,12 @@ func TestFirstSnapshotAppliesSetAndClosesReady(t *testing.T) {
 	default:
 		t.Fatal("ready not closed after the first snapshot")
 	}
+}
+
+func TestEndpointWithoutAddressHasNoMetricsHost(t *testing.T) {
+	md := endpointMetadata(&SnapshotEntry{Namespace: "east", Name: "pool-a"})
+	require.Equal(t, "east/pool-a", md.ID.String())
+	require.Empty(t, md.GetMetricsHost())
 }
 
 func TestSnapshotReplacesFullSet(t *testing.T) {

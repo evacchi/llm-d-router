@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -156,7 +155,7 @@ func NewClassifyAPIHandler(classifier requestClassifier, parsers *handlers.Parse
 		primaryEndpoint := ""
 		if ep := result.PrimaryEndpoint(); ep != nil {
 			if md := ep.GetMetadata(); md != nil {
-				primaryEndpoint = net.JoinHostPort(md.Address, md.Port)
+				primaryEndpoint = md.ID.String()
 			}
 		}
 		logger.V(logging.DEFAULT).Info("EPP classified request", "requestID", reqCtx.Request.ID, "primaryEndpoint", primaryEndpoint)

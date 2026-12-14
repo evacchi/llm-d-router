@@ -50,7 +50,7 @@ with the caller: who pushes, how often, and from which sites.
 |---|---|---|
 | `version` | yes | `1`. Any other value is refused. |
 | `endpoints[].namespace`, `name` | yes | The endpoint's ID. |
-| `address`, `port` | yes | Where requests for the endpoint go. `port` is 1-65535. |
+| `address`, `port` | no | Where the endpoint serves. Give both or neither. `port` is 1-65535. Required when a proxy routes through this EPP, or a plugin connects to the endpoint. A caller that only uses the [classify API](classify_api.md) can omit them. |
 | `labels`, `attributes` | no | As in a file-discovery entry. |
 | `phase` | no | `Available`, `Pending`, `Degraded` or `Unavailable`. Default `Available`. |
 | `metrics.kvCacheUsage` | no | KV-cache utilization, a 0..1 ratio. Clamped to 0..1. |

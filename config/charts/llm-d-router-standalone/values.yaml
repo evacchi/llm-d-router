@@ -355,8 +355,8 @@ router:
                                         # EPP removes client values on the scheduled route; this route skips EPP. The
                                         # P/D sidecar connects to the worker addresses they carry, and caller auth
                                         # signatures must not reach model server pods or their logs. Removed here
-                                        # rather than before ext_proc because EPP reads x-llm-d-pin-host-port and
-                                        # x-llm-d-trusted-caller-auth.
+                                        # rather than before ext_proc because EPP reads x-llm-d-pin-host-port,
+                                        # x-llm-d-allowed-endpoints and x-llm-d-trusted-caller-auth.
                                         request_headers_to_remove:
                                           - x-llm-d-prefiller-host-port
                                           - x-prefiller-host-port
@@ -369,6 +369,7 @@ router:
                                           - x-llm-d-kv-cache-source-host-port
                                           - x-kv-cache-source-host-port
                                           - x-llm-d-pin-host-port
+                                          - x-llm-d-allowed-endpoints
                                           - x-llm-d-trusted-caller-auth
                                         typed_per_filter_config:
                                           envoy.filters.http.ext_proc:

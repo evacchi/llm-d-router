@@ -54,8 +54,8 @@ var canonicalHopByHopHeaders = []string{
 // internalForwardingHeaders are set by the coordinator on outbound phase calls
 // or stamped by EPP or the gateway and read by the coordinator from a phase
 // response; a client copy is dropped, and so is a value of
-// forward_response_headers under these names. EPP routes on epp-profile and
-// x-llm-d-pin-host-port, and answers Prefer: if-available, the
+// forward_response_headers under these names. EPP routes on epp-profile,
+// x-llm-d-pin-host-port and x-llm-d-allowed-endpoints, and answers Prefer: if-available, the
 // conditional-decode probe's signal, with 412 on any other leg. The prefill
 // P2P address and prefill endpoint headers name the prefill pod a decode
 // request pulls from, so a client cannot choose them.
@@ -66,6 +66,7 @@ var internalForwardingHeaders = map[string]bool{
 	reqcommon.UnsanitizedBodyHeaderKey:    true,
 	reqcommon.TrustedCallerAuthHeaderKey:  true,
 	routing.EndpointPinHeader:             true,
+	routing.AllowedEndpointsHeader:        true,
 	routing.PreferHeader:                  true,
 	routing.KVCachePrefillHeader:          true,
 	routing.PrefillEndpointHeader:         true,

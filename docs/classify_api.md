@@ -42,6 +42,8 @@ Content-Type: application/json
 - Headers: the inference request's headers, as they would be sent to the inference server. The router derives the path and method from the URL; client-supplied `:path` and `:method` are ignored. Internal routing headers and the `Authorization` header are dropped before the request enters request processing.
 - Body: the inference request body, exactly as it would be sent to the inference server. It is read and parsed but not forwarded.
 
+To restrict the decision to some endpoints, configure the [`allowed-endpoints-screener`](../pkg/epp/framework/plugins/requesthandling/screener/allowedendpoints/README.md) and list them in `x-llm-d-allowed-endpoints`.
+
 The request is answered for the model named by `x-llm-d-model-name-rewrite`, when set, and is sanitized the same way the data path sanitizes requests before scheduling.
 
 ## Response format

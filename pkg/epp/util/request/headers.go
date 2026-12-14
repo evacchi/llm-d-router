@@ -82,6 +82,7 @@ var (
 	// server does not see them.
 	ScreeningHeaders = sets.New(
 		routing.EndpointPinHeader,
+		routing.AllowedEndpointsHeader,
 	)
 
 	// CallerAuthHeaders carry per-hop caller authentication tokens verified by

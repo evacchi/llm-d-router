@@ -91,6 +91,11 @@ const (
 	// on. The endpoint-pin-screener keeps only that endpoint.
 	EndpointPinHeader = "x-llm-d-pin-host-port"
 
+	// AllowedEndpointsHeader carries the comma-separated <namespace/name> list of
+	// endpoints a request may be scheduled on. The allowed-endpoints-screener
+	// keeps only those.
+	AllowedEndpointsHeader = "x-llm-d-allowed-endpoints"
+
 	// FailedStageHeader is the response header the sidecar's disaggregated
 	// handler sets on every response it writes, to the name of the stage that
 	// failed (StageEncode, StagePrefill, or StageDecode). When no stage failed

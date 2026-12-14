@@ -99,6 +99,7 @@ func TestForwardedHeaders_ExcludesInternalRoutingHeaders(t *testing.T) {
 		OriginalHeaders: http.Header{
 			"X-Llm-D-Epp-Profile":                    {"decode"},
 			"X-Llm-D-Pin-Host-Port":                  {"10.0.3.7:8000"},
+			"X-Llm-D-Allowed-Endpoints":              {"west/pool-a"},
 			"Prefer":                                 {"if-available"},
 			"X-Llm-D-Kv-Cache-Prefill-P2p-Host-Port": {"10.0.0.9:7777"},
 			"X-Llm-D-Prefiller-Data-Parallel-Rank":   {"2"},
@@ -109,7 +110,7 @@ func TestForwardedHeaders_ExcludesInternalRoutingHeaders(t *testing.T) {
 
 	out := rc.ForwardedHeaders()
 
-	for _, name := range []string{"x-llm-d-epp-profile", "x-llm-d-pin-host-port", "prefer", routing.KVCachePrefillHeader, routing.PrefillDataParallelRankHeader} {
+	for _, name := range []string{"x-llm-d-epp-profile", "x-llm-d-pin-host-port", routing.AllowedEndpointsHeader, "prefer", routing.KVCachePrefillHeader, routing.PrefillDataParallelRankHeader} {
 		if _, ok := out[name]; ok {
 			t.Fatalf("%s should not be forwarded: %v", name, out)
 		}
